@@ -1,0 +1,40 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {"hooks": [
+        {"type": "command", "command": "$HOME/.claude/hooks/claude-refs/show.py refs-home $HOME/.claude/hooks/claude-refs/session-start-references.sh home", "timeout": 5},
+        {"type": "command", "command": "$HOME/.claude/hooks/claude-refs/show.py refs $HOME/.claude/hooks/claude-refs/session-start-references.sh folder", "timeout": 5},
+        {"type": "command", "command": "$HOME/.claude/hooks/claude-refs/show.py notes $HOME/.claude/hooks/claude-refs/session-start-notes.sh", "timeout": 5}
+      ]}
+    ],
+    "UserPromptSubmit": [
+      {"hooks": [
+        {"type": "command", "command": "$HOME/.claude/hooks/claude-refs/show.py ctx $HOME/.claude/hooks/claude-refs/context-percent.py", "timeout": 5},
+        {"type": "command", "command": "$HOME/.claude/hooks/claude-refs/show.py ref-update $HOME/.local/bin/ref hook-flag", "timeout": 10}
+      ]}
+    ],
+    "PreToolUse": [
+      {"matcher": "Bash", "hooks": [
+        {"type": "command", "command": "$HOME/.claude/hooks/claude-refs/show.py timeout $HOME/.claude/hooks/claude-refs/pretool-timeout.py", "timeout": 10}
+      ]},
+      {"matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit", "hooks": [
+        {"type": "command", "command": "$HOME/.claude/hooks/claude-refs/show.py readonly $HOME/.claude/hooks/claude-refs/pretool-readonly.py", "timeout": 10}
+      ]}
+    ],
+    "PostToolUse": [
+      {"matcher": "Read|Bash", "hooks": [
+        {"type": "command", "command": "$HOME/.local/bin/ref hook-read", "timeout": 10},
+        {"type": "command", "command": "$HOME/.claude/hooks/claude-refs/post-ref-mirror.py", "timeout": 10}
+      ]},
+      {"matcher": "Edit|Write|Bash", "hooks": [
+        {"type": "command", "command": "$HOME/.claude/hooks/claude-refs/references-autocommit.sh", "timeout": 20}
+      ]}
+    ],
+    "Stop": [
+      {"hooks": [
+        {"type": "command", "command": "$HOME/.claude/hooks/claude-refs/stop-turn-stats.py", "timeout": 10}
+      ]}
+    ]
+  },
+  "statusLine": {"type": "command", "command": "$HOME/.claude/hooks/claude-refs/statusline-usage-tee.py", "padding": 0}
+}

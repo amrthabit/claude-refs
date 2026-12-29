@@ -1,0 +1,7 @@
+#!/bin/bash
+# ctimeout - run a command under a default timeout (pretool-timeout.py inserts it); on expiry say how to allow longer.
+s=${CTIMEOUT_SECS:-10}
+timeout -k 2 "$s" "$@"
+rc=$?
+if [ $rc -eq 124 ]; then echo "ctimeout: '$1' killed after ${s}s; put 'timeout N' in front to allow longer" >&2; fi
+exit $rc

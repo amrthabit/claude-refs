@@ -1,0 +1,629 @@
+#!/usr/bin/env python3
+# ref - our reference store (~/references). A folder links a reference with <folder>/.mandatory_references/<name>;
+# the reverse view (which folders use a reference) is a scan, nothing is stored on the reference side.
+#
+#   ref ls [--long]             every reference with its description (the index); --long: size, files, links
+#   ref show NAME [FILE]        print a reference main file, or another file in it (logged = usage count)
+#   ref link NAME DIR           link a folder to a reference
+#   ref unlink NAME DIR         remove that link
+#   ref links [NAME|DIR]        links of one reference, or of one folder
+#   ref check                   links naming a missing reference, main files over the cap (exit 1)
+#   ref toc NAME                sections of a reference with sizes (what there is to read)
+#   ref show NAME FILE --section TEXT   one ## section of a file
+#   ref status [--session ID | --folder DIR]   one session at a glance: work, linked refs covered/core/untouched,
+#                               on-demand reads, sections read, flag and update events (default: newest session)
+#   ref import SKILL... [--apply]  copy a skill from ~/.claude/skills: SKILL.md -> details.md, core from its
+#                               <!-- SUMMARY --> block or a section map. The skill itself is left alone
+#   ref recore NAME... [--apply]   rebuild a section-map core: description, bold-lead trap lines, section map
+#   ref cost [--last N]         per session: characters taken in from references (base, domain, total, ~% of window)
+#   ref hook-read / hook-flag   hook entry points (PostToolUse Read|Bash, UserPromptSubmit), payload on stdin
+#
+# Base references are the ones linked at ~: they load in every session. All others are domain references.
+# Quota: `min: N` in a reference's frontmatter, else the size of details.md, else the main file.
+# Reads are logged per session to ~/.claude/references-reads.jsonl: session-start injection, ref show, Read of a file.
+# Flag: once context passes FLAG_CTX percent with no domain reference read beyond its core (base references excluded),
+# the prompt carries a note, once per session. Nothing is ever blocked.
+# Updates: every read records the file's git blob; on each prompt, files this session read that changed since
+# (edited by another session) come back as a diff (or a re-read pointer if large), once per change.
+import argparse
+import datetime
+import os
+import signal
+import sys
+
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+HOME = os.path.expanduser("~")
+STORE = os.path.join(HOME, "references")
+# folders that may carry links (globs, colon separated); export REF_ROOTS to change
+ROOTS = [os.path.expanduser(r) for r in
+         os.environ.get("REF_ROOTS", "~/tickets/*:~/tasks/*:~/projects/*:~").split(":")]
+BODY = "SKILL.md"
+MAIN_CAP = 3000
+LOG_DIR = os.path.join(HOME, ".local/state/claude-refs")
+LOG_FILE = os.path.join(LOG_DIR, "ref.log")
+READS = os.path.join(HOME, ".claude/references-reads.jsonl")
+FLAG_CTX = 10.0
+WINDOW = 200000  # fallback; set window_est in ~/.config/claude-refs/settings.conf
+try:
+    for _l in open(os.path.expanduser("~/.config/claude-refs/settings.conf")):
+        _k, _, _v = _l.strip().partition("=")
+        if _k == "window_est" and _v.isdigit(): WINDOW = int(_v)
+except OSError:
+    pass
+
+
+def log(level, msg):
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(LOG_FILE, "a") as fh:
+            fh.write("%s %s %s\n" % (stamp, level, msg))
+    except OSError:
+        pass
+
+
+def names():
+    return sorted(n for n in os.listdir(STORE)
+                  if not n.startswith(".") and os.path.isfile(os.path.join(STORE, n, BODY)))
+
+
+def resolve(name, fname=None):
+    """(reference, file inside it). A name that is not a top-level reference may be a part inside one,
+    e.g. `handoff` -> work/process/handoff/SKILL.md."""
+    import glob
+    if name in names():
+        return name, fname or BODY
+    hits = sorted(glob.glob(os.path.join(STORE, "*", "*", name, BODY)) + glob.glob(os.path.join(STORE, "*", name, BODY)))
+    if not hits:
+        sys.exit("no such reference or part: %s (have: %s)" % (name, " ".join(names())))
+    part = os.path.dirname(os.path.relpath(hits[0], STORE))
+    ref, inner = part.split("/", 1)
+    return ref, inner + "/" + (fname or BODY)
+
+
+def need(name):
+    if name not in names():
+        sys.exit("no such reference: %s (have: %s)" % (name, " ".join(names())))
+
+
+def linked():
+    """(folder, name) for every <folder>/.mandatory_references/<name> under the roots."""
+    import glob
+    out, seen = [], set()
+    for pattern in ROOTS:
+        for folder in glob.glob(pattern):
+            d = os.path.join(folder, ".mandatory_references")
+            if d in seen or not os.path.isdir(d):
+                continue
+            seen.add(d)
+            out.extend((folder, n) for n in sorted(os.listdir(d)))
+    return out
+
+
+def folders_of(name):
+    return [f for f, n in linked() if n == name]
+
+
+def cmd_ls(a):
+    for n in names():
+        size = os.path.getsize(os.path.join(STORE, n, BODY))
+        extra = sorted(f for f in os.listdir(os.path.join(STORE, n)) if f != BODY)
+        linked_to = [os.path.relpath(f, HOME) for f in folders_of(n)]
+        import re
+        m = re.search(r"^description:\s*(.*)$", open(os.path.join(STORE, n, BODY)).read(), re.M)
+        if a.long:
+            print("%-24s %6d  +%-24s %s" % (n, size, ",".join(extra) or "-", " ".join(linked_to) or "-"))
+        else:
+            print("%-22s %s" % (n, (m.group(1) if m else "")[:150]))
+
+
+def cmd_show(a):
+    ref, fname = resolve(a.name, a.file)
+    path = os.path.join(STORE, ref, fname)
+    if not os.path.isfile(path):
+        sys.exit("no file %s in %s (ref toc %s)" % (fname, ref, ref))
+    log("INFO", "show %s %s cwd=%s" % (ref, fname, os.getcwd()))
+    if a.section:
+        hits = [t for h, t in sections(path) if a.section.lower() in h.lower()]
+        if not hits:
+            sys.exit("no section matching %r in %s (ref toc %s)" % (a.section, fname, a.name))
+        sys.stdout.write("".join(hits))
+        return
+    with open(path) as fh:
+        sys.stdout.write(fh.read())
+
+
+def quota(name):
+    import re
+    main = os.path.join(STORE, name, BODY)
+    m = re.search(r"^min:\s*(\d+)\s*$", open(main).read().split("\n---", 1)[0], re.M)
+    if m:
+        return int(m.group(1))
+    det = os.path.join(STORE, name, "details.md")
+    return os.path.getsize(det) if os.path.isfile(det) else os.path.getsize(main)
+
+
+def sections(path):
+    """[(heading, text)] split on '## ' lines; text before the first heading is '(top)'."""
+    out, head, buf = [], "(top)", []
+    for line in open(path).read().splitlines(True):
+        if line.startswith("## "):
+            if "".join(buf).strip():
+                out.append((head, "".join(buf)))
+            head, buf = line[3:].strip(), [line]
+        else:
+            buf.append(line)
+    if "".join(buf).strip():
+        out.append((head, "".join(buf)))
+    return out
+
+
+def files_of(name):
+    base = os.path.join(STORE, name)
+    out = []
+    for root, _dirs, files in os.walk(base):
+        for f in sorted(files):
+            out.append(os.path.relpath(os.path.join(root, f), base))
+    return sorted(out, key=lambda x: (x != BODY, x != "details.md", x))
+
+
+def cmd_toc(a):
+    if a.file:
+        ref, fname = resolve(a.name, a.file)
+        path = os.path.join(STORE, ref, fname)
+        print("%s %s" % (ref, fname))
+        for h, t in sections(path):
+            print("  %6d  # %s" % (len(t), h))
+        return
+    need(a.name)
+    print("%s  quota %d chars (read any mix; ref show %s FILE [--section TEXT])" % (a.name, quota(a.name), a.name))
+    for f in files_of(a.name):
+        path = os.path.join(STORE, a.name, f)
+        print("  %6d  %s" % (os.path.getsize(path), f))
+        if f == "details.md":
+            secs = sections(path)
+            if len(secs) > 1:
+                for h, t in secs:
+                    print("  %6d      # %s" % (len(t), h))
+
+
+def blob(path):
+    """git blob id of a file (same as git hash-object), so an old read can be diffed against now"""
+    import hashlib
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        return None
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
+
+
+def log_read(session, name, what, chars, cwd, path=None):
+    import json
+    row = {"ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+           "session": session, "ref": name, "what": what, "chars": chars, "cwd": cwd}
+    if path:
+        row["path"] = os.path.relpath(path, STORE)
+        row["blob"] = blob(path)
+    try:
+        with open(READS, "a") as fh:
+            fh.write(json.dumps(row) + "\n")
+    except OSError:
+        pass
+
+
+def reads_by_session():
+    import json
+    out = {}
+    if not os.path.exists(READS):
+        return out, None
+    newest = None
+    for line in open(READS):
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        out.setdefault(r["session"], {}).setdefault(r["ref"], []).append(r)
+        newest = r["session"]
+    return out, newest
+
+
+def folder_refs(cwd):
+    """every reference linked from cwd up to HOME, all levels combined, nearest first"""
+    d, out, have = cwd, [], names()
+    while d:
+        m = os.path.join(d, ".mandatory_references")
+        if os.path.isdir(m):
+            out += [n for n in sorted(os.listdir(m)) if n in have and n not in out]
+        if d in (HOME, "/"):
+            break
+        d = os.path.dirname(d)
+    return out
+
+
+def base():
+    """references linked at ~ (loaded in every session)"""
+    d = os.path.join(HOME, ".mandatory_references")
+    return set(os.listdir(d)) if os.path.isdir(d) else set()
+
+
+def tally(rows, name):
+    return min(sum(r["chars"] for r in rows.get(name, [])), quota(name))
+
+
+def coverage(rows, name):
+    """'covered' = core seen (injected or shown) plus at least one read beyond the core; else 'core' or 'untouched'"""
+    rs = rows.get(name, [])
+    core = any(r["what"] == "core injected" or r.get("path", "").endswith("/" + BODY) and r["path"].count("/") == 1
+               for r in rs)
+    deeper = [r for r in rs if r["what"] not in ("core injected", "flagged", "notified")
+              and not (r.get("path", "").endswith("/" + BODY) and r["path"].count("/") == 1)]
+    return ("covered" if deeper else "core" if core else "untouched"), deeper
+
+
+def cost(rows):
+    """actual characters this session took in from references (uncapped), split base / domain / injected"""
+    always = base()
+    c = {"base": 0, "domain": 0, "injected": 0}
+    for name, rs in rows.items():
+        for r in rs:
+            if r["what"] in ("flagged", "notified"):
+                continue
+            c["base" if name in always else "domain"] += r["chars"]
+            if r["what"] == "core injected":
+                c["injected"] += r["chars"]
+    c["total"] = c["base"] + c["domain"]
+    return c
+
+
+def cmd_cost(a):
+    """every logged session: what referencing cost it"""
+    by, _ = reads_by_session()
+    print("%-9s %-16s %-34s %8s %8s %8s %7s" % ("session", "first read UTC", "folder", "base", "domain", "total", "~tok%"))
+    rows = []
+    for sess, r in by.items():
+        if sess.startswith("TEST"):
+            continue
+        allr = [x for rs in r.values() for x in rs]
+        first = min(x["ts"] for x in allr)
+        cwd = next((x["cwd"] for x in allr if x.get("cwd")), "").replace(HOME, "~")
+        rows.append((first, sess, cwd, cost(r)))
+    for first, sess, cwd, c in sorted(rows)[-a.last:]:
+        print("%-9s %-16s %-34s %8d %8d %8d %6.1f%%" % (sess[:8], first[:16].replace("T", " "), cwd[-34:],
+              c["base"], c["domain"], c["total"], 100.0 * c["total"] / 4 / WINDOW))
+
+
+def pick_session(a):
+    by, newest = reads_by_session()
+    if a.session:
+        return a.session, by
+    if a.folder:
+        root = os.path.realpath(a.folder)
+        cands = [s for s, rows in by.items() for rs in rows.values() for r in rs
+                 if r.get("cwd", "").startswith(root)]
+        if not cands:
+            sys.exit("no logged session under " + root)
+        return cands[-1], by
+    return newest, by
+
+
+def cmd_status(a):
+    sess, by = pick_session(a)
+    if not sess or sess not in by:
+        sys.exit("no reads logged" + (" for " + sess if sess else ""))
+    rows = by[sess]
+    allrows = sorted((r for rs in rows.values() for r in rs), key=lambda r: r["ts"])
+    cwd = next((r["cwd"] for r in allrows if r.get("cwd")), "")
+    tp = os.path.join(HOME, ".claude/projects", cwd.replace("/", "-"), sess + ".jsonl")
+    ctx = ctx_pct(tp) if os.path.exists(tp) else 0
+    print("session %s  in %s  reads %s..%s UTC  context now %d%%" % (
+        sess[:8], cwd.replace(HOME, "~"), allrows[0]["ts"][11:16], allrows[-1]["ts"][11:16], ctx))
+    always = base()
+    for b in sorted(always & set(rows) & set(names())):
+        w = sorted(set(r["what"].split(" ", 1)[-1] for r in rows[b] if r["what"] not in ("flagged", "notified")))
+        print("%-9s %d / %d (%d%%): %s" % (b, tally(rows, b), quota(b), 100 * tally(rows, b) // max(quota(b), 1), ", ".join(w)))
+    linked = [n for n in folder_refs(cwd) if n not in always]
+    extra = sorted(n for n in rows if n not in linked and n not in always and n in names())
+    state = {n: coverage(rows, n) for n in linked + extra}
+    cnt = {k: sum(1 for n in linked if state[n][0] == k) for k in ("covered", "core", "untouched")}
+    print("linked %d: covered %d, core only %d, untouched %d   on demand (not linked): %s" % (
+        len(linked), cnt["covered"], cnt["core"], cnt["untouched"], ", ".join(extra) or "-"))
+    for n in linked + extra:
+        st, deeper = state[n]
+        parts = sorted(set(r["what"].replace("show ", "").replace("Read ", "") for r in deeper))
+        print("  %-24s %-8s %-9s %6d/%-6d %3d%%  %s" % (n, "linked" if n in linked else "demand", st,
+              tally(rows, n), quota(n), 100 * tally(rows, n) // max(quota(n), 1), ", ".join(parts)))
+    c = cost(rows)
+    print("cost      %d chars read in total (~%d tokens, %.1f%% of the window): base %d, domain %d (injected cores %d)" % (
+        c["total"], c["total"] // 4, 100.0 * c["total"] / 4 / WINDOW, c["base"], c["domain"], c["injected"]))
+    ev = [(r["ts"][11:16], r["what"], r.get("path", r["ref"])) for r in allrows if r["what"] in ("flagged", "notified")]
+    for t, what, where in ev:
+        print("event %s %s %s" % (t, "low-reading flag fired" if what == "flagged" else "update delivered:", "" if what == "flagged" else where))
+
+
+def hook_payload():
+    import json
+    try:
+        return json.load(sys.stdin)
+    except ValueError:
+        return {}
+
+
+def cmd_hook_read(_):
+    import re
+    p = hook_payload()
+    tool, ti, tr = p.get("tool_name"), p.get("tool_input") or {}, p.get("tool_response") or {}
+    session, cwd = p.get("session_id", "?"), p.get("cwd", "")
+    if tool == "Read":
+        path = os.path.realpath(ti.get("file_path", ""))
+        if not path.startswith(STORE + "/"):
+            return
+        rel = os.path.relpath(path, STORE).split("/", 1)
+        content = tr.get("file", {}).get("content") if isinstance(tr, dict) and isinstance(tr.get("file"), dict) else None
+        log_read(session, rel[0], "Read " + (rel[1] if len(rel) > 1 else ""), len(content) if content else os.path.getsize(path), cwd, path)
+    elif tool == "Bash":
+        matches = list(re.finditer(r"(?:^|[;&|\n]\s*)ref\s+show\s+([^\s;&|]+)(?:[ \t]+([^\s;&|]+))?", ti.get("command", "")))
+        for m in matches:
+            out = tr.get("stdout", "") if isinstance(tr, dict) else ""
+            fname = m.group(2) if m.group(2) and not m.group(2).startswith("-") and ">" not in m.group(2) and "<" not in m.group(2) else None
+            try:
+                ref, rel = resolve(m.group(1), fname)
+            except SystemExit:
+                continue
+            chars = len(out)
+            fp = os.path.join(STORE, ref, rel)
+            if len(matches) > 1:
+                chars = os.path.getsize(fp) if os.path.isfile(fp) else 0
+            log_read(session, ref, "show " + rel, chars, cwd, fp if os.path.isfile(fp) else None)
+
+
+def ctx_pct(transcript):
+    import json
+    usage = None
+    try:
+        for line in open(transcript):
+            if '"usage"' not in line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            msg = rec.get("message") or {}
+            if rec.get("type") == "assistant" and msg.get("usage") and not rec.get("isSidechain"):
+                usage = msg["usage"]
+    except OSError:
+        return 0.0
+    if not usage:
+        return 0.0
+    tok = usage.get("input_tokens", 0) + usage.get("cache_read_input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
+    return 100.0 * tok / WINDOW
+
+
+def updates_since_read(session, rows):
+    """files this session read whose content changed since; returns notice text and marks them notified"""
+    import subprocess
+    last = {}
+    for name, rs in rows.items():
+        for r in rs:
+            if r.get("path") and r.get("blob"):
+                last[r["path"]] = r
+            if r.get("what") == "notified" and r.get("path"):
+                last[r["path"]] = r
+    parts = []
+    for rel, r in sorted(last.items()):
+        now = blob(os.path.join(STORE, rel))
+        if not now or now == r["blob"]:
+            continue
+        d = subprocess.run(["git", "-C", STORE, "diff", "--no-color", "-U1", r["blob"], now],
+                           capture_output=True, text=True).stdout
+        body = d if d and len(d) <= 1500 else "(diff %d chars; read it again: ref show %s)" % (len(d), rel.replace("/", " ", 1))
+        parts.append("- %s changed since you read it:\n%s" % (rel, body))
+        log_read(session, rel.split("/", 1)[0], "notified", 0, "", os.path.join(STORE, rel))
+    if not parts:
+        return ""
+    return "REFERENCES UPDATED since this session read them (edited elsewhere; use the new text):\n" + "\n".join(parts)
+
+
+def cmd_hook_flag(_):
+    import json
+    p = hook_payload()
+    session = p.get("session_id")
+    rows_all = reads_by_session()[0].get(session, {})
+    notes = []
+    upd = updates_since_read(session, rows_all)
+    if upd:
+        notes.append(upd)
+    refs = folder_refs(p.get("cwd", ""))
+    def emit():
+        if notes:
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "\n\n".join(notes)}}))
+    if not refs or any(r.get("what") == "flagged" for rs in rows_all.values() for r in rs):
+        return emit()
+    pct = ctx_pct(p.get("transcript_path", ""))
+    if pct < FLAG_CTX:
+        return emit()
+    always = base()
+    domain = [n for n in refs if n not in always]
+    if not domain or any(coverage(rows_all, n)[0] == "covered" for n in set(domain) | set(rows_all) - always if n in names()):
+        return emit()
+    msg = ("REFERENCE READING: context is at %d%% and no domain reference has been read beyond its core yet. "
+           "Linked here: %s. Before the next step that touches one of these subsystems, read the part it needs: "
+           "`ref toc NAME details.md`, then `ref show NAME details.md --section TEXT`." % (pct, ", ".join(domain)))
+    log("WARN", "flag session=%s ctx=%.0f%% no domain reference covered" % (session, pct))
+    log_read(session, refs[0], "flagged", 0, p.get("cwd", ""))
+    notes.append(msg)
+    print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "\n\n".join(notes)}}))
+
+
+def trap_lines(path, budget):
+    """bold lead-ins of bullets ('- **X**' / 'N. **X**'), gotcha/rule/trap sections first, deduped, within budget"""
+    import re
+    secs = sections(path)
+    hot = re.compile(r"gotcha|trap|rule|never|always|warn|pitfall|caveat|must|don't|do not|burned", re.I)
+    ordered = [x for x in secs if hot.search(x[0])] + [x for x in secs if not hot.search(x[0])]
+    out, seen, used = [], set(), 0
+    for _h, text in ordered:
+        for m in re.finditer(r"^\s*(?:[-*]|\d+\.)\s+\*\*(.+?)\*\*", text, re.M):
+            t = m.group(1).strip().rstrip(".:")
+            if len(t) < 12 or t.lower() in seen:
+                continue
+            line = "- %s\n" % t
+            if used + len(line) > budget:
+                return out
+            seen.add(t.lower()); out.append(line); used += len(line)
+    return out
+
+
+def cmd_recore(a):
+    """rebuild section-map cores (no SUMMARY): description, trap lines, then the section map"""
+    import re
+    for name in a.names:
+        main = os.path.join(STORE, name, BODY)
+        det = os.path.join(STORE, name, "details.md")
+        if not (os.path.isfile(main) and os.path.isfile(det)):
+            print("SKIP %s" % name); continue
+        cur = open(main).read()
+        if "Sections of details.md" not in cur:
+            print("SKIP %s: hand or SUMMARY core" % name); continue
+        head = cur.split("\n\n", 1)[0] + "\n\n"
+        desc = re.search(r"^description:\s*(.*)$", cur, re.M)
+        traps = trap_lines(det, 1500)
+        lines = ["%s\n" % (desc.group(1) if desc else name)]
+        if traps:
+            lines += ["\nTraps (full text: `ref show %s details.md --section TEXT`):\n" % name] + traps
+        lines.append("\nSections of details.md:\n")
+        for h, t in sections(det):
+            if h == "(top)":
+                continue
+            line = "- %s (%d)\n" % (h, len(t))
+            if len(head) + sum(map(len, lines)) + len(line) > MAIN_CAP - 40:
+                lines.append("- ... (`ref toc %s details.md`)\n" % name)
+                break
+            lines.append(line)
+        if a.apply:
+            with open(main, "w") as fh:
+                fh.write(head + "".join(lines))
+        print("%-22s traps=%d chars=%d" % (name, len(traps), len(head) + sum(map(len, lines))))
+    if not a.apply:
+        print("dry run (add --apply)")
+
+
+def cmd_import(a):
+    import re, shutil
+    skills = os.path.join(HOME, ".claude/skills")
+    for name in a.skills:
+        src = os.path.join(skills, name)
+        dst = os.path.join(STORE, name)
+        if not os.path.isfile(os.path.join(src, BODY)):
+            print("SKIP %s: no skill" % name); continue
+        if os.path.exists(dst):
+            print("SKIP %s: %s exists" % (name, dst)); continue
+        text = open(os.path.join(src, BODY)).read()
+        desc = re.search(r"^description:\s*(.*)$", text, re.M)
+        summ = re.search(r"<!-- SUMMARY -->\s*(.*?)\s*<!-- /SUMMARY -->", text, re.S)
+        extra = os.path.isdir(os.path.join(src, "references"))
+        print("%s: core from %s%s" % (name, "SUMMARY" if summ else "section map", ", references/ kept" if extra else ""))
+        if not a.apply:
+            continue
+        shutil.copytree(src, dst, symlinks=True)
+        os.rename(os.path.join(dst, BODY), os.path.join(dst, "details.md"))
+        more = " Deeper files: `references/*.md` (`ref show %s references/<file>`)." % name if extra else ""
+        head = ("---\nname: %s\ndescription: %s\n---\n# %s - core (full text: `ref show %s details.md`.%s)\n\n"
+                % (name, desc.group(1) if desc else name, name, name, more))
+        if summ:
+            body = summ.group(1) + "\n"
+        else:
+            lines = ["%s\n" % (desc.group(1) if desc else name), "Sections of details.md (read what the step needs: "
+                     "`ref show %s details.md --section TEXT`):\n" % name]
+            for h, t in sections(os.path.join(dst, "details.md")):
+                if h == "(top)":
+                    continue
+                line = "- %s (%d)\n" % (h, len(t))
+                if len(head) + sum(map(len, lines)) + len(line) > MAIN_CAP - 40:
+                    lines.append("- ... (`ref toc %s details.md`)\n" % name)
+                    break
+                lines.append(line)
+            body = "".join(lines)
+        with open(os.path.join(dst, BODY), "w") as fh:
+            fh.write(head + body)
+        log("INFO", "import %s summary=%s" % (name, bool(summ)))
+    if not a.apply:
+        print("dry run, nothing written (add --apply)")
+
+
+def cmd_link(a):
+    need(a.name)
+    folder = os.path.realpath(a.dir)
+    if not os.path.isdir(folder):
+        sys.exit("not a folder: " + folder)
+    fwd = os.path.join(folder, ".mandatory_references", a.name)
+    os.makedirs(os.path.dirname(fwd), exist_ok=True)
+    if os.path.lexists(fwd):
+        print("exists  " + fwd)
+    else:
+        os.symlink(os.path.join(STORE, a.name), fwd)
+        print("linked  %s -> %s" % (fwd, os.path.join(STORE, a.name)))
+    log("INFO", "link %s %s" % (a.name, folder))
+
+
+def cmd_unlink(a):
+    fwd = os.path.join(os.path.realpath(a.dir), ".mandatory_references", a.name)
+    if os.path.islink(fwd):
+        os.unlink(fwd)
+        print("removed " + fwd)
+    log("INFO", "unlink %s %s" % (a.name, a.dir))
+
+
+def cmd_links(a):
+    if a.target is None:
+        for f, n in linked():
+            print("%-24s %s" % (n, f))
+    elif a.target in names():
+        for f in folders_of(a.target):
+            print(f)
+    else:
+        d = os.path.join(os.path.realpath(a.target), ".mandatory_references")
+        if os.path.isdir(d):
+            for n in sorted(os.listdir(d)):
+                print(n)
+
+
+def cmd_check(_):
+    bad = 0
+    have = set(names())
+    for n in have:
+        size = os.path.getsize(os.path.join(STORE, n, BODY))
+        if size > MAIN_CAP:
+            print("OVER CAP  %s/%s is %d chars, cap %d: move depth to another file" % (n, BODY, size, MAIN_CAP)); bad += 1
+    for f, n in linked():
+        if n not in have:
+            print("MISSING  %s/.mandatory_references/%s names no reference" % (f, n)); bad += 1
+    print("ok" if not bad else "%d problem(s)" % bad)
+    sys.exit(1 if bad else 0)
+
+
+def main():
+    p = argparse.ArgumentParser(description="reference store linked from work folders")
+    sub = p.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("ls"); s.add_argument("--long", action="store_true", help="sizes, files, linked folders")
+    s = sub.add_parser("show"); s.add_argument("name"); s.add_argument("file", nargs="?")
+    s.add_argument("--section", help="print only the ## sections whose heading contains this text")
+    s = sub.add_parser("toc"); s.add_argument("name"); s.add_argument("file", nargs="?", help="list the ## sections of this file")
+    s = sub.add_parser("cost"); s.add_argument("--last", type=int, default=20)
+    s = sub.add_parser("status"); s.add_argument("--session"); s.add_argument("--folder", help="newest session that worked under this folder")
+    sub.add_parser("hook-read"); sub.add_parser("hook-flag")
+    s = sub.add_parser("import"); s.add_argument("skills", nargs="+"); s.add_argument("--apply", action="store_true")
+    s = sub.add_parser("recore"); s.add_argument("names", nargs="+"); s.add_argument("--apply", action="store_true")
+    for nm in ("link", "unlink"):
+        s = sub.add_parser(nm); s.add_argument("name"); s.add_argument("dir")
+    s = sub.add_parser("links"); s.add_argument("target", nargs="?")
+    sub.add_parser("check")
+    a = p.parse_args()
+    {"ls": cmd_ls, "show": cmd_show, "link": cmd_link, "unlink": cmd_unlink,
+     "links": cmd_links, "check": cmd_check, "toc": cmd_toc, "status": cmd_status,
+     "hook-read": cmd_hook_read, "hook-flag": cmd_hook_flag, "import": cmd_import, "cost": cmd_cost, "recore": cmd_recore}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

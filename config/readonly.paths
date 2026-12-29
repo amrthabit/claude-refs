@@ -1,0 +1,2 @@
+# Folders Claude may read but not change, one per line. Used by pretool-readonly.py.
+# ~/my-own-work

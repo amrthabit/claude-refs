@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""PreToolUse guard: folders Claude may read but not change, one per line in ~/.config/claude-refs/readonly.paths.
+
+Write/Edit/MultiEdit/NotebookEdit on a path under one of them -> deny.
+Bash that names one, or runs with its cwd inside one -> every command segment must be a known read
+(cat, ls, grep, git log/diff/status/show, ...) with no redirect to a file; anything else -> deny.
+A guard rail against mistakes, not a sandbox: a script that does not name the folder can still write there.
+Log: ~/.local/state/claude-refs/readonly.log
+"""
+import json
+import os
+import re
+import shlex
+import sys
+from datetime import datetime, timezone
+
+HOME = os.path.expanduser("~")
+CONFIG = os.path.join(HOME, ".config/claude-refs/readonly.paths")
+LOG = os.path.join(HOME, ".local/state/claude-refs/readonly.log")
+
+
+def protected():
+    try:
+        with open(CONFIG) as f:
+            lines = [line.strip() for line in f]
+    except OSError:
+        return []
+    return [os.path.realpath(os.path.expanduser(line)) for line in lines if line and not line.startswith("#")]
+
+
+PATHS = protected()
+
+READ_CMDS = {"cat", "ls", "head", "tail", "grep", "egrep", "zgrep", "rg", "tree", "wc", "diff", "stat", "file",
+             "less", "du", "df", "pwd", "echo", "cd", "true", "readlink", "realpath", "basename", "dirname",
+             "sort", "uniq", "cut", "md5sum", "sha256sum", "cmp", "find", "jq", "column", "date", "which"}
+GIT_READ = {"status", "diff", "log", "show", "blame", "rev-parse", "ls-files", "ls-tree", "grep", "describe",
+            "shortlog", "reflog", "cat-file", "merge-base", "name-rev", "for-each-ref", "whatchanged"}
+FIND_WRITE = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"}
+REDIRECT = re.compile(r"(^|[^<>&0-9])>{1,2}(?!&)\s*(\S+)")
+
+
+def under(path):
+    if not path:
+        return False
+    p = os.path.realpath(os.path.expanduser(path))
+    return any(p == r or p.startswith(r + os.sep) for r in PATHS)
+
+
+def names_one(command):
+    text = re.sub(r"~(?=/)|\$HOME\b|\$\{HOME\}", lambda _m: HOME, command)
+    return any(re.search(re.escape(r) + r"(?![\w.-])", text) for r in PATHS)
+
+
+def segment_ok(seg):
+    try:
+        words = shlex.split(seg)
+    except ValueError:
+        return False, "unparsable command"
+    while words and re.match(r"^\w+=", words[0]):
+        words = words[1:]
+    if not words:
+        return True, ""
+    cmd = os.path.basename(words[0])
+    if cmd == "git":
+        rest, args = words[1:], []
+        while rest:
+            w = rest.pop(0)
+            if w in ("-C", "-c", "--git-dir", "--work-tree", "--namespace") and rest:
+                rest.pop(0)
+            elif not w.startswith("-"):
+                args.append(w)
+        sub = args[0] if args else ""
+        if sub in GIT_READ:
+            return True, ""
+        if sub in ("branch", "remote", "tag", "stash") and len(args) == 1:
+            return True, ""
+        return False, "git %s is a write" % (sub or "(no subcommand)")
+    if cmd == "find" and FIND_WRITE.intersection(words):
+        return False, "find with " + " ".join(sorted(FIND_WRITE.intersection(words)))
+    if cmd in READ_CMDS:
+        return True, ""
+    return False, "%s is not a known read-only command" % cmd
+
+
+def check_bash(command, cwd):
+    if not (names_one(command) or under(cwd)):
+        return None
+    for m in REDIRECT.finditer(command):
+        target = os.path.expandvars(m.group(2).rstrip(";&|)").strip("\"'"))
+        if target == "/dev/null":
+            continue
+        if under(os.path.join(cwd or HOME, os.path.expanduser(target))):
+            return "output redirect to %s" % target
+    for seg in re.split(r"\|\||&&|[;|\n]", command):
+        ok, why = segment_ok(seg.strip())
+        if not ok:
+            return why
+    return None
+
+
+def log(line):
+    try:
+        os.makedirs(os.path.dirname(LOG), exist_ok=True)
+        with open(LOG, "a") as f:
+            f.write("%s %s\n" % (datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), line))
+    except OSError:
+        pass
+
+
+def main():
+    if not PATHS:
+        return
+    data = json.load(sys.stdin)
+    tool = data.get("tool_name", "")
+    ti = data.get("tool_input") or {}
+    reason = None
+    if tool in ("Write", "Edit", "MultiEdit", "NotebookEdit"):
+        path = ti.get("file_path") or ti.get("notebook_path") or ""
+        if under(path):
+            reason = "%s on %s" % (tool, path)
+    elif tool == "Bash":
+        why = check_bash(ti.get("command", ""), data.get("cwd", ""))
+        if why:
+            reason = "Bash: " + why
+    if reason:
+        log("deny " + reason)
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse", "permissionDecision": "deny",
+            "permissionDecisionReason": "This folder is read-only for Claude (" + reason
+            + "). Say what to change; the user makes the change."}}))
+
+
+if __name__ == "__main__":
+    main()
