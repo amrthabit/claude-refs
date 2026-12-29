@@ -47,7 +47,7 @@ Prefixes `grep`, `find`, `curl`, `ssh` and similar with `ctimeout`, only where t
 
 ## Read-only folders (`--with-readonly`)
 
-List folders in `~/.config/claude-refs/readonly.paths`. Edits inside them are refused, and shell commands that name them must consist of known read commands.
+List folders in `~/.config/claude-refs/readonly.paths`. Edits inside them are refused, and shell commands that name them must consist of known read commands. It follows `cd`, looks inside `$(...)`, and refuses the options that make a reading command write, such as `sort -o`.
 
 It works on the text of the command. So it also refuses a harmless command that merely *mentions* the folder, and it does not stop a script that writes there without naming it. It prevents accidents. For real protection use file permissions or a sandbox.
 

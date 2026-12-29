@@ -113,6 +113,16 @@ with tempfile.TemporaryDirectory() as tmp:
     transcript.write_text(usage(500))
     _, _, h = hook(ref, "hook-flag", session_id=sid, cwd=str(task), transcript_path=str(transcript))
     check("nudge when nothing was read deeper", "REFERENCE READING" in h.get("additionalContext", "") and "Linked here: db" in h["additionalContext"], h)
+    ctx = home / ".cache/claude-usage/ctx"
+    ctx.mkdir(parents=True, exist_ok=True)
+    (ctx / "big.json").write_text(json.dumps({"used_percentage": 5, "context_window_size": 10000}))
+    _, out, _ = hook(ref, "hook-flag", session_id="big", cwd=str(task), transcript_path=str(transcript))
+    check("nudge goes by the session's real window", out == {}, out)
+    (home / "code/app/.mandatory_references").mkdir(parents=True)
+    (home / "code/app/.mandatory_references/db").symlink_to(db)
+    with (home / ".config/claude-refs/settings.conf").open("a") as f:
+        f.write("ref_roots=~/code/*:~\n")
+    check("ref_roots setting", run("ref", "links", "db").stdout == f"{home}/code/app\n", run("ref", "links", "db").stdout)
     hook(ref, "hook-read", session_id="s2", cwd=str(task), tool_name="Bash", tool_input={"command": "ref show db details.md"}, tool_response={"stdout": "x" * 40})
     _, out, _ = hook(ref, "hook-flag", session_id="s2", cwd=str(task), transcript_path=str(transcript))
     check("no nudge after reading", out == {}, out)
@@ -150,11 +160,27 @@ with tempfile.TemporaryDirectory() as tmp:
     (home / ".config/claude-refs/readonly.paths").write_text("# c\n~/mine\n")
     for command, denied in [("rm ~/mine/x", True), ("cat ~/mine/x", False), ("echo a > $HOME/mine/x", True),
                             ('echo a >> "${HOME}/mine/x"', True), ("cat ~/mine/x > /tmp/y", False),
-                            ("git -C ~/mine log", False), ("git -C ~/mine commit -m x", True), ("rm ~/mine-other/x", False), ("rm /tmp/x", False)]:
+                            ("git -C ~/mine log", False), ("git -C ~/mine commit -m x", True), ("rm ~/mine-other/x", False), ("rm /tmp/x", False),
+                            ("cd ~/mine && echo a > x", True), ("cd ~/mine && cat x > /tmp/y", False), ("cd ~ && cat ~/mine/x > mine/y", True),
+                            ("sort -o ~/mine/x /tmp/y", True), ("sort -uo ~/mine/x /tmp/y", True), ("uniq /tmp/a ~/mine/x", True),
+                            ("echo $(rm ~/mine/x)", True), ('echo "`rm ~/mine/x`"', True), ("cat <(rm ~/mine/x)", True),
+                            ("echo $(cat ~/mine/x)", False), ("echo a 2> ~/mine/x", True), ("echo a &> ~/mine/x", True),
+                            ("echo a >| ~/mine/x", True), ("cat ~/mine/x 2>&1 | head", False), ("cat ~/mine/x 2>/dev/null", False),
+                            ("D=~/mine; echo a > $D/x", True), ("grep 'a|b > c' ~/mine/x", False), ("cat ~/mine/x & rm ~/mine/x", True),
+                            ("git -C ~/mine stash", True), ("git -C ~/mine stash list", False), ("git -C ~/mine diff --output=x", True)]:
         got = bash("pretool-readonly.py", command).get("permissionDecision") == "deny"
         check(f"read-only: {command} -> {'deny' if denied else 'allow'}", got == denied)
     h = hook("pretool-readonly.py", session_id=sid, cwd=tmp, tool_name="Write", tool_input={"file_path": str(home / "mine/a")})[2]
     check("read-only: Write denied", h.get("permissionDecision") == "deny", h)
+
+with tempfile.TemporaryDirectory() as tmp:
+    home = pathlib.Path(tmp)
+    r = subprocess.run([ROOT / "install.py", "--apply", "--no-statusline", "--skip", "notes", "--skip", "start", "--skip", "stop-turn-stats"],
+                       capture_output=True, text=True, env={**os.environ, "HOME": tmp})
+    text = (home / ".claude/settings.json").read_text() if r.returncode == 0 else ""
+    check("--skip leaves out hook, reference and command", "session-start-references" in text and "stop-turn-stats" not in text
+          and not (home / "references/notes").exists() and not (home / ".mandatory_references/notes").is_symlink()
+          and not (home / ".claude/commands/start.md").exists() and (home / ".mandatory_references/work").is_symlink(), r.stderr)
 
 print(f"\n{failed} failed" if failed else "\nall passed")
 sys.exit(1 if failed else 0)

@@ -22,8 +22,8 @@ STORE = HOME / "references"
 
 
 class Installer:
-    def __init__(self, apply):
-        self.apply = apply
+    def __init__(self, apply, skip):
+        self.apply, self.skip = apply, set(skip)
 
     def do(self, text, action):
         print(("" if self.apply else "would ") + text)
@@ -45,6 +45,9 @@ class Installer:
 
     def tree(self, folder, dst, keep=False):
         for src in sorted((SRC / folder).rglob("*")):
+            top = pathlib.Path(src.relative_to(SRC / folder).parts[0]).stem
+            if folder in ("references", "commands") and top in self.skip:
+                continue
             if src.is_file() and "__pycache__" not in src.parts:
                 self.copy(src, dst / src.relative_to(SRC / folder), keep)
 
@@ -60,6 +63,7 @@ class Installer:
                     hooks = [h for h in hooks if "pretool-timeout" not in h["command"]]
                 if not readonly:
                     hooks = [h for h in hooks if "pretool-readonly" not in h["command"]]
+                hooks = [h for h in hooks if not self.skip & {pathlib.Path(w).stem for w in h["command"].split()}]
                 if hooks:
                     have.setdefault("hooks", {}).setdefault(event, []).append({**group, "hooks": hooks})
         if statusline and "statusLine" not in have:
@@ -84,12 +88,14 @@ def main():
     p.add_argument("--no-statusline", action="store_true", help="do not set a status line")
     p.add_argument("--with-timeout", action="store_true", help="also put a 10 s timeout on commands that tend to hang")
     p.add_argument("--with-readonly", action="store_true", help="also guard the folders in readonly.paths")
+    p.add_argument("--skip", action="append", default=[], metavar="NAME",
+                   help="leave out a hook, starter reference or command by name (repeatable), e.g. stop-turn-stats, notes")
     a = p.parse_args()
     for tool in ("git", "jq"):
         if not shutil.which(tool):
             sys.exit(f"{tool} is needed, install it first")
 
-    i = Installer(a.apply)
+    i = Installer(a.apply, a.skip)
     i.tree("bin", HOME / ".local/bin")
     i.tree("hooks", HOOKS)
     i.tree("commands", HOME / ".claude/commands", keep=True)
@@ -102,7 +108,7 @@ def main():
             subprocess.run([*git, "add", "-A"], check=True)
             subprocess.run([*git, "commit", "-q", "-m", "starter references"], check=True)
         i.do(f"make {STORE} a git repo", init)
-    for name in ("work", "notes"):
+    for name in sorted({"work", "notes"} - i.skip):
         link = HOME / ".mandatory_references" / name
         if not link.is_symlink():
             def add(link=link, name=name):

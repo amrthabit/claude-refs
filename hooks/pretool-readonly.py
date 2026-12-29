@@ -36,7 +36,10 @@ READ_CMDS = {"cat", "ls", "head", "tail", "grep", "egrep", "zgrep", "rg", "tree"
 GIT_READ = {"status", "diff", "log", "show", "blame", "rev-parse", "ls-files", "ls-tree", "grep", "describe",
             "shortlog", "reflog", "cat-file", "merge-base", "name-rev", "for-each-ref", "whatchanged"}
 FIND_WRITE = {"-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprintf", "-fls"}
-REDIRECT = re.compile(r"(^|[^<>&0-9])>{1,2}(?!&)\s*(\S+)")
+# options that make a reading command write a file (or run one)
+WRITE_OPT = {"sort": r"-[a-zA-Z]*o|--o", "tree": r"-[a-zA-Z]*o", "less": r"-[a-zA-Z]*[oO]|--log-file|--LOG-FILE",
+             "git": r"--out", "rg": r"--pre$|--pre="}
+REDIRECT = "\x01"  # what split() puts in place of a live > operator
 
 
 def under(path):
@@ -51,16 +54,57 @@ def names_one(command):
     return any(re.search(re.escape(r) + r"(?![\w.-])", text) for r in PATHS)
 
 
-def segment_ok(seg):
-    try:
-        words = shlex.split(seg)
-    except ValueError:
-        return False, "unparsable command"
+def split(command):
+    """The simple commands in shell text. Quotes are respected; $(...), backticks and (...) come out as commands of
+    their own and leave a "$" behind; each live > becomes the word REDIRECT, except copies like 2>&1."""
+    out, frames, i = [], [["", "", ""]], 0  # frame: text so far, open quote, what closes it
+    while i < len(command):
+        c, two, f = command[i], command[i:i + 2], frames[-1]
+        i += 1
+        if f[1] == "'":
+            f[0] += c
+            f[1] = "" if c == "'" else "'"
+        elif c == "\\":
+            f[0] += two
+            i += 1
+        elif c == "`" and f[2] == "`" or c == ")" and f[2] == ")" and not f[1]:
+            out.append(frames.pop()[0])
+        elif two == "$(" or c == "`" or c == "(" and not f[1]:
+            i += two == "$("
+            f[0] += "" if c == "(" else "$"
+            frames.append(["", "", "`" if c == "`" else ")"])
+        elif f[1]:
+            f[0] += c
+            f[1] = "" if c == '"' else '"'
+        elif c in "'\"":
+            f[0] += c
+            f[1] = c
+        elif c == "#" and (not f[0] or f[0][-1].isspace()):
+            while i < len(command) and command[i] != "\n":
+                i += 1
+        elif c == ">" or two == "&>":
+            m = re.match(r"&?>{1,2}(?:&(\d+|-)|[|&])?", command[i - 1:])
+            i += m.end() - 1
+            f[0] = re.sub(r"(^|\s)\d+$", r"\1", f[0]) + (" " if m.group(1) else " %s " % REDIRECT)
+        elif c in ";|&\n":
+            out.append(f[0])
+            f[0] = ""
+        else:
+            f[0] += c
+    return out + [f[0] for f in reversed(frames)]
+
+
+def segment_ok(words):
     while words and re.match(r"^\w+=", words[0]):
         words = words[1:]
     if not words:
         return True, ""
     cmd = os.path.basename(words[0])
+    for w in words[1:]:
+        if cmd in WRITE_OPT and re.match(WRITE_OPT[cmd], w):
+            return False, "%s %s can write a file" % (cmd, w)
+    if cmd == "uniq" and sum(not w.startswith("-") for w in words) > 2:
+        return False, "uniq with an output file"
     if cmd == "git":
         rest, args = words[1:], []
         while rest:
@@ -70,9 +114,11 @@ def segment_ok(seg):
             elif not w.startswith("-"):
                 args.append(w)
         sub = args[0] if args else ""
-        if sub in GIT_READ:
+        if sub == "reflog" and args[1:2] in (["expire"], ["delete"]):
+            return False, "git reflog %s is a write" % args[1]
+        if sub in GIT_READ or sub == "stash" and args[1:2] in (["list"], ["show"]):
             return True, ""
-        if sub in ("branch", "remote", "tag", "stash") and len(args) == 1:
+        if sub in ("branch", "remote", "tag") and len(args) == 1:
             return True, ""
         return False, "git %s is a write" % (sub or "(no subcommand)")
     if cmd == "find" and FIND_WRITE.intersection(words):
@@ -85,16 +131,26 @@ def segment_ok(seg):
 def check_bash(command, cwd):
     if not (names_one(command) or under(cwd)):
         return None
-    for m in REDIRECT.finditer(command):
-        target = os.path.expandvars(m.group(2).rstrip(";&|)").strip("\"'"))
-        if target == "/dev/null":
-            continue
-        if under(os.path.join(cwd or HOME, os.path.expanduser(target))):
-            return "output redirect to %s" % target
-    for seg in re.split(r"\|\||&&|[;|\n]", command):
-        ok, why = segment_ok(seg.strip())
+    dirs = [cwd or HOME]  # everywhere the command has been: a relative target is checked against each
+    for seg in split(command):
+        try:
+            words = shlex.split(seg)
+        except ValueError:
+            return "unparsable command"
+        while REDIRECT in words:
+            k = words.index(REDIRECT)
+            target = os.path.expandvars("".join(words[k + 1:k + 2]))
+            del words[k:k + 2]
+            if "$" in target:
+                return "output redirect to a path that cannot be resolved here"
+            if any(under(os.path.join(d, os.path.expanduser(target))) for d in dirs):
+                return "output redirect to %s" % target
+        ok, why = segment_ok(words)
         if not ok:
             return why
+        if words[:1] == ["cd"]:
+            to = os.path.expandvars(next((w for w in words[1:] if not w.startswith("-")), HOME))
+            dirs += PATHS if "$" in to else [os.path.join(d, os.path.expanduser(to)) for d in dirs]
     return None
 
 

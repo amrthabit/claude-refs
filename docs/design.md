@@ -37,7 +37,7 @@ At session start every level from the working folder up to `~` is combined, near
 | `~/tasks` | in every task |
 | `~/tasks/12-migration` | in that task |
 
-The scan looks in the folders of `REF_ROOTS`, by default `~/tickets/*:~/tasks/*:~/projects/*:~`. Loading itself does not depend on it. Any folder below `~` works.
+The scan looks in the folders of `ref_roots` in `settings.conf` (or the variable `REF_ROOTS`), by default `~/tickets/*:~/tasks/*:~/projects/*:~`. Loading itself does not depend on it. Any folder below `~` works.
 
 ## Loading
 

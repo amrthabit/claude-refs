@@ -36,9 +36,8 @@ signal.signal(signal.SIGPIPE, signal.SIG_DFL)
 
 HOME = os.path.expanduser("~")
 STORE = os.path.join(HOME, "references")
-# folders that may carry links (globs, colon separated); export REF_ROOTS to change
-ROOTS = [os.path.expanduser(r) for r in
-         os.environ.get("REF_ROOTS", "~/tickets/*:~/tasks/*:~/projects/*:~").split(":")]
+# folders that may carry links (globs, colon separated); ref_roots in settings.conf or REF_ROOTS changes it
+ROOTS = "~/tickets/*:~/tasks/*:~/projects/*:~"
 BODY = "SKILL.md"
 MAIN_CAP = 3000
 LOG_DIR = os.path.join(HOME, ".local/state/claude-refs")
@@ -50,8 +49,10 @@ try:
     for _l in open(os.path.expanduser("~/.config/claude-refs/settings.conf")):
         _k, _, _v = _l.strip().partition("=")
         if _k == "window_est" and _v.isdigit(): WINDOW = int(_v)
+        if _k == "ref_roots" and _v: ROOTS = _v
 except OSError:
     pass
+ROOTS = [os.path.expanduser(r) for r in os.environ.get("REF_ROOTS", ROOTS).split(":")]
 
 
 def log(level, msg):
@@ -316,7 +317,7 @@ def cmd_status(a):
     allrows = sorted((r for rs in rows.values() for r in rs), key=lambda r: r["ts"])
     cwd = next((r["cwd"] for r in allrows if r.get("cwd")), "")
     tp = os.path.join(HOME, ".claude/projects", cwd.replace("/", "-"), sess + ".jsonl")
-    ctx = ctx_pct(tp) if os.path.exists(tp) else 0
+    ctx = ctx_pct(tp, sess) if os.path.exists(tp) else 0
     print("session %s  in %s  reads %s..%s UTC  context now %d%%" % (
         sess[:8], cwd.replace(HOME, "~"), allrows[0]["ts"][11:16], allrows[-1]["ts"][11:16], ctx))
     always = base()
@@ -378,9 +379,17 @@ def cmd_hook_read(_):
             log_read(session, ref, "show " + rel, chars, cwd, fp if os.path.isfile(fp) else None)
 
 
-def ctx_pct(transcript):
+def ctx_pct(transcript, session):
+    """Claude Code's own number when statusline-usage-tee.py saved one for this session, else transcript / window"""
     import json
-    usage = None
+    usage, window = None, WINDOW
+    try:
+        cw = json.load(open(os.path.join(HOME, ".cache/claude-usage/ctx", session + ".json")))
+        if cw.get("used_percentage"):
+            return float(cw["used_percentage"])
+        window = cw.get("context_window_size") or WINDOW
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
     try:
         for line in open(transcript):
             if '"usage"' not in line:
@@ -397,7 +406,7 @@ def ctx_pct(transcript):
     if not usage:
         return 0.0
     tok = usage.get("input_tokens", 0) + usage.get("cache_read_input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
-    return 100.0 * tok / WINDOW
+    return 100.0 * tok / window
 
 
 def updates_since_read(session, rows):
@@ -440,7 +449,7 @@ def cmd_hook_flag(_):
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "\n\n".join(notes)}}))
     if not refs or any(r.get("what") == "flagged" for rs in rows_all.values() for r in rs):
         return emit()
-    pct = ctx_pct(p.get("transcript_path", ""))
+    pct = ctx_pct(p.get("transcript_path", ""), session or "")
     if pct < FLAG_CTX:
         return emit()
     always = base()

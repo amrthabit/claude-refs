@@ -31,7 +31,7 @@ git clone https://github.com/amrthabit/claude-refs && cd claude-refs
 ./install.py --apply
 ```
 
-Your existing `settings.json` is backed up and merged. Options: `--with-timeout`, `--with-readonly`, `--no-statusline`. See [docs/hooks.md](docs/hooks.md).
+Your existing `settings.json` is backed up and merged. Options: `--with-timeout`, `--with-readonly`, `--no-statusline`, `--skip NAME` (a hook, starter reference or command you do not want). See [docs/hooks.md](docs/hooks.md).
 
 ## Five minutes
 
